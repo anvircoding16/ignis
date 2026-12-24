@@ -40,10 +40,12 @@ class ContainerPool:
             detach=True,
             network_disabled=True,
             mem_limit="128m",
+            memswap_limit="128m",                # <-- Add 1: disables swap
             nano_cpus=500_000_000,
             pids_limit=64,
             read_only=True,
-            # Allow tiny 16MB in-memory /tmp for C++ compilation (exec needed to run binary)
+            cap_drop=["ALL"],                    # <-- Add 2: drops all Linux capabilities
+            security_opt=["no-new-privileges"],  # <-- Add 3: blocks privilege escalation
             tmpfs={"/tmp": "size=16m,exec"},
             labels={"ignis.pool": "true"},
         )
