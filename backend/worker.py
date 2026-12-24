@@ -1,7 +1,7 @@
 import json
 import time
 import redis
-from sandbox import run_untrusted_code
+from sandbox import pool, run_untrusted_code
 
 r = redis.Redis(
     host="127.0.0.1",
@@ -12,22 +12,27 @@ r = redis.Redis(
 
 def start_worker():
     print("Ignis Worker listening for jobs on 'ignis:queue'...")
-    while True:
-        raw_job = r.rpop("ignis:queue")
-        if raw_job is None:
-            time.sleep(0.1)
-            continue
+    try:
+        while True:
+            raw_job = r.rpop("ignis:queue")
+            if raw_job is None:
+                time.sleep(0.1)
+                continue
 
-        job = json.loads(raw_job)
-        job_id = job["job_id"]
+            job = json.loads(raw_job)
+            job_id = job["job_id"]
 
-        print(f"[Worker] Executing job {job_id}...")
-        r.setex(f"job:{job_id}", 3600, json.dumps({"status": "running"}))
+            print(f"[Worker] Executing job {job_id}...")
+            r.setex(f"job:{job_id}", 3600, json.dumps({"status": "running"}))
 
-        result = run_untrusted_code(job["code"])
+            result = run_untrusted_code(job["code"])
 
-        r.setex(f"job:{job_id}", 3600, json.dumps(result))
-        print(f"[Worker] Finished job {job_id} in {result['latency_ms']}ms")
+            r.setex(f"job:{job_id}", 3600, json.dumps(result))
+            print(f"[Worker] Finished job {job_id} in {result['latency_ms']}ms")
+    except KeyboardInterrupt:
+        print("\n[Worker] Shutting down and cleaning up container pool...")
+    finally:
+        pool.shutdown()
 
 if __name__ == "__main__":
     start_worker()
