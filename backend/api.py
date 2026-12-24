@@ -24,6 +24,8 @@ class CodeSubmission(BaseModel):
 def submit_code(submission: CodeSubmission):
     if not submission.code.strip():
         raise HTTPException(status_code=400, detail="Code cannot be empty")
+    if submission.language not in {"python", "javascript", "cpp"}:
+        raise HTTPException(status_code=400, detail="Unsupported language")
     
     job_id = str(uuid.uuid4())
     job_payload = {

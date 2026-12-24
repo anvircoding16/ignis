@@ -1,3 +1,4 @@
+import base64
 import queue
 import threading
 import time
@@ -5,29 +6,46 @@ import docker
 
 client = docker.from_env()
 
+LANGUAGE_CONFIG = {
+    "python": {
+        "image": "python:3.11-alpine",
+        "pool_size": 2,
+    },
+    "javascript": {
+        "image": "node:20-alpine",
+        "pool_size": 2,
+    },
+    "cpp": {
+        "image": "frolvlad/alpine-gxx",
+        "pool_size": 2,
+    },
+}
+
 class ContainerPool:
-    def __init__(self, image: str = "python:3.11-alpine", pool_size: int = 3):
+    def __init__(self, image: str, pool_size: int = 2):
         self.image = image
         self.pool_size = pool_size
         self.warm_containers = queue.Queue(maxsize=pool_size)
         self._shutdown = False
 
-        print(f"[Pool] Warming up {pool_size} isolated containers...")
+        print(f"[Pool:{image}] Warming up {pool_size} containers...")
         for _ in range(pool_size):
             self._add_warm_container()
-        print("[Pool] Ready! All warm containers online.")
+        print(f"[Pool:{image}] Ready!")
 
     def _create_isolated_container(self):
         return client.containers.run(
             image=self.image,
-            command=["sleep", "infinity"],   # Keep container alive & idle
+            command=["sleep", "infinity"],
             detach=True,
-            network_disabled=True,           # Zero internet access
-            mem_limit="128m",                # 128MB RAM cap
-            nano_cpus=500_000_000,           # 0.5 CPU core cap
-            pids_limit=64,                   # Stop fork bombs
-            read_only=True,                  # Immutable root filesystem
-            labels={"ignis.pool": "true"},   # Tag for easy cleanup
+            network_disabled=True,
+            mem_limit="128m",
+            nano_cpus=500_000_000,
+            pids_limit=64,
+            read_only=True,
+            # Allow tiny 16MB in-memory /tmp for C++ compilation (exec needed to run binary)
+            tmpfs={"/tmp": "size=16m,exec"},
+            labels={"ignis.pool": "true"},
         )
 
     def _add_warm_container(self):
@@ -37,19 +55,16 @@ class ContainerPool:
             container = self._create_isolated_container()
             self.warm_containers.put(container)
         except Exception as e:
-            print(f"[Pool Error] Failed to spawn container: {e}")
+            print(f"[Pool Error:{self.image}] {e}")
 
     def acquire(self):
         try:
-            # Grab an already-warmed container immediately
             return self.warm_containers.get(timeout=2)
         except queue.Empty:
-            # Fallback to cold-start if traffic spikes past pool size
-            print("[Pool Warning] Pool empty! Falling back to cold start.")
+            print(f"[Pool Warning:{self.image}] Pool empty! Falling back to cold start.")
             return self._create_isolated_container()
 
     def recycle_async(self, container):
-        """Destroy used container and replenish pool in background so worker isn't blocked."""
         def _cleanup_and_replace():
             try:
                 container.remove(force=True)
@@ -68,17 +83,50 @@ class ContainerPool:
             except Exception:
                 pass
 
-# Initialize a global pool of 3 warm containers when worker starts
-pool = ContainerPool(pool_size=3)
+# Spin up warm pools for all supported languages
+POOLS = {
+    lang: ContainerPool(image=cfg["image"], pool_size=cfg["pool_size"])
+    for lang, cfg in LANGUAGE_CONFIG.items()
+}
 
-def run_untrusted_code(user_code: str, timeout_sec: int = 3) -> dict:
+def shutdown_all_pools():
+    for pool in POOLS.values():
+        pool.shutdown()
+
+def _build_exec_command(language: str, user_code: str, timeout_sec: int) -> list[str]:
+    # Base64-encode user code to eliminate shell quoting/escaping bugs
+    b64_code = base64.b64encode(user_code.encode("utf-8")).decode("ascii")
+
+    if language == "python":
+        shell_cmd = f"echo {b64_code} | base64 -d > /tmp/main.py && timeout -s KILL {timeout_sec} python /tmp/main.py"
+    elif language == "javascript":
+        shell_cmd = f"echo {b64_code} | base64 -d > /tmp/main.js && timeout -s KILL {timeout_sec} node /tmp/main.js"
+    elif language == "cpp":
+        shell_cmd = (
+            f"echo {b64_code} | base64 -d > /tmp/main.cpp && "
+            f"timeout -s KILL {timeout_sec} g++ -O2 /tmp/main.cpp -o /tmp/main && "
+            f"timeout -s KILL {timeout_sec} /tmp/main"
+        )
+    else:
+        raise ValueError(f"Unsupported language: {language}")
+
+    return ["sh", "-c", shell_cmd]
+
+def run_untrusted_code(user_code: str, language: str = "python", timeout_sec: int = 3) -> dict:
+    if language not in POOLS:
+        return {
+            "status": "error",
+            "exit_code": -1,
+            "output": f"Unsupported language '{language}'. Choose from: {list(POOLS.keys())}",
+            "latency_ms": 0,
+        }
+
+    pool = POOLS[language]
     container = pool.acquire()
     start_time = time.perf_counter()
 
-    # Run python inside the warm container with Linux `timeout` to kill infinite loops
-    exec_cmd = ["timeout", "-s", "KILL", str(timeout_sec), "python", "-c", user_code]
-
     try:
+        exec_cmd = _build_exec_command(language, user_code, timeout_sec)
         exit_code, output_bytes = container.exec_run(
             cmd=exec_cmd,
             stdout=True,
@@ -88,7 +136,6 @@ def run_untrusted_code(user_code: str, timeout_sec: int = 3) -> dict:
         elapsed_ms = (time.perf_counter() - start_time) * 1000
         logs = output_bytes.decode("utf-8", errors="replace").strip()
 
-        # Exit code 137 means Linux `timeout -s KILL` terminated the process
         if exit_code == 137:
             return {
                 "status": "timeout",
@@ -111,5 +158,4 @@ def run_untrusted_code(user_code: str, timeout_sec: int = 3) -> dict:
             "latency_ms": round((time.perf_counter() - start_time) * 1000, 2),
         }
     finally:
-        # Never reuse a dirty container—destroy & replace asynchronously!
         pool.recycle_async(container)
